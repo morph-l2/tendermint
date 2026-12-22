@@ -637,6 +637,7 @@ func createSwitch(
 	stateSyncReactor *statesync.Reactor,
 	consensusReactor *cs.Reactor,
 	evidenceReactor *evidence.Reactor,
+	upgraded bool,
 	nodeInfo p2p.NodeInfo,
 	nodeKey *p2p.NodeKey,
 	p2pLogger log.Logger,
@@ -650,7 +651,11 @@ func createSwitch(
 	sw.SetLogger(p2pLogger)
 	sw.AddReactor("BLOCKCHAIN", bcReactor)
 	sw.AddReactor("CONSENSUS", consensusReactor)
-	sw.AddReactor("EVIDENCE", evidenceReactor)
+	// Only PBFT nodes gossip evidence. Keep the evidence pool available to
+	// the block executor for replaying historical PBFT blocks.
+	if !upgraded {
+		sw.AddReactor("EVIDENCE", evidenceReactor)
+	}
 	sw.AddReactor("STATESYNC", stateSyncReactor)
 
 	sw.SetNodeInfo(nodeInfo)
@@ -906,6 +911,12 @@ func NewNode(
 
 	notifier := l2node.NewNotifier(l2Node, consensusLogger)
 
+	// Whether this node is past the PBFT -> single-sequencer upgrade. Decided
+	// once at startup from the committed height (upgrade.SetStore was called
+	// above, so the persisted upgrade height is loaded). Used to skip wiring
+	// PBFT-only P2P surface — currently the evidence reactor / channel.
+	upgraded := upgrade.IsUpgraded(state.LastBlockHeight + 1)
+
 	// Make Evidence Reactor
 	evidenceReactor, evidencePool, err := createEvidenceReactor(config, dbProvider, stateDB, blockStore, logger)
 	if err != nil {
@@ -954,7 +965,7 @@ func NewNode(
 	)
 	stateSyncReactor.SetLogger(logger.With("module", "statesync"))
 
-	nodeInfo, err := makeNodeInfo(config, nodeKey, txIndexer, genDoc, state)
+	nodeInfo, err := makeNodeInfo(config, nodeKey, txIndexer, genDoc, state, upgraded)
 	if err != nil {
 		return nil, err
 	}
@@ -966,7 +977,7 @@ func NewNode(
 	p2pLogger := logger.With("module", "p2p")
 	sw := createSwitch(
 		config, transport, p2pMetrics, peerFilters, bcReactor, stateSyncReactor,
-		consensusReactor, evidenceReactor, nodeInfo, nodeKey, p2pLogger,
+		consensusReactor, evidenceReactor, upgraded, nodeInfo, nodeKey, p2pLogger,
 	)
 
 	if err = sw.AddPersistentPeers(splitAndTrimEmpty(config.P2P.PersistentPeers, ",", " ")); err != nil {
@@ -1468,6 +1479,7 @@ func makeNodeInfo(
 	txIndexer txindex.TxIndexer,
 	genDoc *types.GenesisDoc,
 	state sm.State,
+	upgraded bool,
 ) (
 	p2p.DefaultNodeInfo,
 	error,
@@ -1492,7 +1504,6 @@ func makeNodeInfo(
 			cs.DataChannel,
 			cs.VoteChannel,
 			cs.VoteSetBitsChannel,
-			evidence.EvidenceChannel,
 			statesync.SnapshotChannel,
 			statesync.ChunkChannel,
 			sequencer.BlockBroadcastChannel,
@@ -1503,6 +1514,14 @@ func makeNodeInfo(
 			TxIndex:    txIndexerStatus,
 			RPCAddress: config.RPC.ListenAddress,
 		},
+	}
+
+	// Only advertise the evidence channel (0x38) before the single-sequencer
+	// upgrade. After upgrade the evidence reactor is not registered (see
+	// createSwitch), so advertising the channel would make honest peers send on
+	// a channel this node no longer serves.
+	if !upgraded {
+		nodeInfo.Channels = append(nodeInfo.Channels, evidence.EvidenceChannel)
 	}
 
 	if config.P2P.PexReactor {
